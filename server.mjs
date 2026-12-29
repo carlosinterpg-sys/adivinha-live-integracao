@@ -1,13 +1,21 @@
 import express from "express";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import { TikTokLiveConnection, WebcastEvent, ControlEvent } from "tiktok-live-connector";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
+
 const PORT = process.env.PORT || 10000;
 const USERNAME = (process.env.TIKTOK_USERNAME || "lucasarcanjo128").replace(/^@/, "");
+const SIMULATE_ENABLED = process.env.ALLOW_SIMULATION !== "false";
+const RETRY_MS = Number(process.env.TIKTOK_RETRY_MS || 60000);
 
 const rounds = [
   { answer: "FUTEBOL", emoji: "⚽", hint: "Esporte jogado com os pés, 11 contra 11." },
@@ -21,9 +29,11 @@ let roundIndex = 0;
 let hintShown = false;
 let solved = false;
 let tiktokStatus = "Aguardando conexão com a LIVE";
-let scores = new Map();
+let lastError = null;
+const scores = new Map();
 let recent = [];
 let nextRoundTimer = null;
+let retryTimer = null;
 
 const normalize = value => String(value || "")
   .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
@@ -34,6 +44,8 @@ function state() {
   return {
     username: USERNAME,
     status: tiktokStatus,
+    lastError,
+    simulationEnabled: SIMULATE_ENABLED,
     round: roundIndex + 1,
     totalRounds: rounds.length,
     emoji: hintShown ? r.emoji : "❓",
@@ -41,22 +53,25 @@ function state() {
     solved,
     scores: [...scores.entries()]
       .map(([name, points]) => ({ name, points }))
-      .sort((a,b) => b.points - a.points)
+      .sort((a, b) => b.points - a.points)
       .slice(0, 10),
     recent: recent.slice(-6).reverse()
   };
 }
+
 function broadcast() {
   const message = JSON.stringify({ type: "state", data: state() });
   for (const client of wss.clients) {
     if (client.readyState === WebSocket.OPEN) client.send(message);
   }
 }
+
 function logEvent(message) {
   recent.push(message);
   if (recent.length > 12) recent.shift();
   broadcast();
 }
+
 function nextRound() {
   roundIndex = (roundIndex + 1) % rounds.length;
   hintShown = false;
@@ -65,52 +80,107 @@ function nextRound() {
   broadcast();
 }
 
-app.use(express.static("public"));
-app.get("/health", (_req, res) => res.json({ ok: true, tiktokStatus, username: USERNAME }));
+function handleChat(nickname, comment) {
+  const cleanName = String(nickname || "espectador").trim() || "espectador";
+  const text = String(comment || "");
+  logEvent(`${cleanName}: ${text}`);
+  if (solved || normalize(text) !== normalize(rounds[roundIndex].answer)) return;
+
+  solved = true;
+  scores.set(cleanName, (scores.get(cleanName) || 0) + 100);
+  logEvent(`🏆 ${cleanName} acertou primeiro! +100 pontos`);
+  broadcast();
+  if (nextRoundTimer) clearTimeout(nextRoundTimer);
+  nextRoundTimer = setTimeout(nextRound, 8000);
+}
+
+function handleGift(nickname, giftName = "presente") {
+  const cleanName = String(nickname || "espectador").trim() || "espectador";
+  hintShown = true;
+  logEvent(`🎁 Presente (${giftName}) de ${cleanName}: dica revelada`);
+}
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, tiktokStatus, username: USERNAME, lastError });
+});
+
+app.post("/api/sim/chat", (req, res) => {
+  if (!SIMULATE_ENABLED) return res.status(403).json({ ok: false, error: "Simulação desativada" });
+  const { nickname, comment } = req.body || {};
+  handleChat(nickname, comment);
+  res.json({ ok: true, state: state() });
+});
+
+app.post("/api/sim/gift", (req, res) => {
+  if (!SIMULATE_ENABLED) return res.status(403).json({ ok: false, error: "Simulação desativada" });
+  const { nickname, giftName } = req.body || {};
+  handleGift(nickname, giftName);
+  res.json({ ok: true, state: state() });
+});
+
+app.post("/api/sim/next-round", (_req, res) => {
+  if (!SIMULATE_ENABLED) return res.status(403).json({ ok: false, error: "Simulação desativada" });
+  if (nextRoundTimer) clearTimeout(nextRoundTimer);
+  nextRound();
+  res.json({ ok: true, state: state() });
+});
+
 wss.on("connection", ws => {
   ws.send(JSON.stringify({ type: "state", data: state() }));
   ws.on("message", raw => {
-    // Heartbeat do navegador: mantém a sessão de teste ativa.
     if (raw.toString() === "ping") ws.send("pong");
   });
 });
 
-const client = new TikTokLiveConnection(USERNAME);
+function createTikTokClient(username) {
+  try {
+    return new TikTokLiveConnection(username, {
+      enableEulerStream: false,
+      disableEulerFallback: true
+    });
+  } catch {
+    return new TikTokLiveConnection(username);
+  }
+}
+
+const client = createTikTokClient(USERNAME);
+
 client.on(WebcastEvent.CHAT, event => {
   const nickname = event.user?.displayId || event.user?.nickname || "espectador";
-  const comment = event.content || "";
-  logEvent(`${nickname}: ${comment}`);
-  if (solved || normalize(comment) !== normalize(rounds[roundIndex].answer)) return;
-
-  solved = true;
-  scores.set(nickname, (scores.get(nickname) || 0) + 100);
-  logEvent(`🏆 ${nickname} acertou primeiro! +100 pontos`);
-  broadcast();
-  if (nextRoundTimer) clearTimeout(nextRoundTimer);
-  nextRoundTimer = setTimeout(nextRound, 8000);
+  handleChat(nickname, event.content || "");
 });
+
 client.on(WebcastEvent.GIFT, event => {
   const nickname = event.user?.displayId || "espectador";
-  hintShown = true;
-  logEvent(`🎁 Presente recebido de ${nickname}: dica revelada`);
+  handleGift(nickname, event.giftName || "presente");
 });
+
 client.on(ControlEvent.ERROR, ({ info, exception }) => {
-  tiktokStatus = `Erro na conexão: ${info || exception?.message || "verifique se a LIVE está ativa"}`;
+  const msg = info || exception?.message || "verifique se a LIVE está ativa";
+  lastError = msg;
+  tiktokStatus = `Erro na conexão: ${msg}`;
   broadcast();
 });
 
 async function startTikTok() {
+  if (retryTimer) clearTimeout(retryTimer);
   try {
     tiktokStatus = `Conectando a @${USERNAME}...`;
     broadcast();
     await client.connect();
+    lastError = null;
     tiktokStatus = `Conectado à LIVE de @${USERNAME}`;
     broadcast();
   } catch (error) {
-    tiktokStatus = `Não conectou: ${error?.message || "a conta pode não estar ao vivo"}`;
+    const msg = error?.message || "a conta pode não estar ao vivo";
+    lastError = msg;
+    tiktokStatus = `Modo simulação disponível — TikTok indisponível: ${msg}`;
     broadcast();
-    console.error(error);
-    setTimeout(startTikTok, 30000);
+    console.error("[TikTok]", msg);
+    retryTimer = setTimeout(startTikTok, RETRY_MS);
   }
 }
 
