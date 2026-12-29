@@ -10,8 +10,8 @@
     "node": ">=20"
   },
   "dependencies": {
-    "express": "*",
-    "ws": "*",
-    "tiktok-live-connector": "*"
+    "express": "^4.21.2",
+    "ws": "^8.18.0",
+    "tiktok-live-connector": "^2.0.0"
   }
 }
